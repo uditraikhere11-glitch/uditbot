@@ -9,6 +9,9 @@ import tempfile
 import time
 import unittest
 from contextlib import closing
+from unittest.mock import patch
+
+from src.broker import snapshot_coordinator
 
 from src.broker.broker_snapshot import (
     LIVE_BOOKS, NS, BookEvidence, BookStatus, BrokerSnapshot, EvidenceRequest,
@@ -80,6 +83,43 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(self.count,1)
         self.assertEqual(c.path.stat().st_mode&0o777,0o600)
         self.assertEqual(c.directory.stat().st_mode&0o777,0o700)
+
+    def test_last_reader_removing_wal_during_invalidation(self):
+        coordinator = self.coordinator()
+        initial = coordinator.acquire(self.request())
+        self.assertIsInstance(initial, BrokerSnapshot)
+        wal = Path(str(coordinator.path) + '-wal')
+        reader = sqlite3.connect(coordinator.path)
+        self.addCleanup(reader.close)
+        reader.execute('BEGIN')
+        reader.execute('SELECT COUNT(*) FROM snapshots').fetchone()
+        self.assertTrue(wal.exists())
+        check_private = snapshot_coordinator._private
+        closed = False
+
+        def close_last_reader(path, **kwargs):
+            nonlocal closed
+            if path == wal and not closed:
+                reader.close()
+                closed = True
+                self.assertFalse(wal.exists())
+            return check_private(path, **kwargs)
+
+        with patch.object(snapshot_coordinator, '_private', side_effect=close_last_reader):
+            coordinator.invalidate(coordinator.account_key, 'MUTATION_BEFORE_SEND', 'simulated')
+        self.assertTrue(closed)
+        self.assertFalse((coordinator.directory / 'authority_fault').exists())
+        refreshed = coordinator.acquire(self.request())
+        self.assertIsInstance(refreshed, BrokerSnapshot)
+        self.assertGreater(refreshed.generation.mutation_epoch, initial.generation.mutation_epoch)
+        self.assertNotEqual(refreshed.snapshot_id, initial.snapshot_id)
+
+    def test_dangling_sqlite_sidecar_is_rejected(self):
+        coordinator = self.coordinator()
+        wal = Path(str(coordinator.path) + '-wal')
+        wal.symlink_to(coordinator.directory / 'missing-target')
+        with self.assertRaises(EvidenceUnavailable):
+            coordinator._connect()
 
     def test_token_owner_mutation_and_journal_invalidation(self):
         c=self.coordinator();s=c.acquire(self.request());self.assertIsInstance(s,BrokerSnapshot,s)

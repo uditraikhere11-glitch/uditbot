@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from datetime import datetime
 import threading
 import zoneinfo
+from src.engine.watcher_risk_classification import legacy_risks
 from src.engine.owner_lot_evidence import GATE_BOOKS, prepare_owner_lots, prepare_protected_prior_day_buy_history
 from src.engine.unified_exit_reconciliation import (
     ReconciliationEvidenceError, reconcile_verified_exits, _exchange_time, verified_flat_delivery_day,
@@ -2311,6 +2312,36 @@ class StartupReconciliationGate:
         if books is not None and books["errors"]:
             oid, reason = next(iter(books["errors"].items()))
             return self._fail_reconciliation_locked(f"Owner holding {oid}: {reason}", starting_halt_generation)
+
+        # Broker proof verifies holdings and executions. Acknowledged parents
+        # must also have a durable watcher record free of unresolved risks.
+        if books is not None and books["verified"]:
+            try:
+                pending, terminal = self.db.load_watcher_state()
+                for oid, (account, security, quantity) in books["verified"].items():
+                    record = terminal.get(oid)
+                    if (oid in pending or not isinstance(record, dict)
+                            or record.get("order_id") != oid
+                            or record.get("security_id") != security
+                            or record.get("account_id") not in (None, "", account)
+                            or (self.db.account_id and self.db.account_id != account)
+                            or type(record.get("confirmed_position_open_qty")) is not int
+                            or record["confirmed_position_open_qty"] != quantity
+                            or record != self.watcher.terminal_orders.get(oid)):
+                        return self._fail_reconciliation_locked(
+                            f"Owner lot {oid}: durable watcher parent missing or ambiguous",
+                            starting_halt_generation,
+                        )
+                    risks = legacy_risks(record)
+                    if risks:
+                        return self._fail_reconciliation_locked(
+                            f"Owner lot {oid}: unresolved watcher risk ({', '.join(risks)})",
+                            starting_halt_generation,
+                        )
+            except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
+                return self._fail_reconciliation_locked(
+                    "Owner lot watcher readback unavailable", starting_halt_generation,
+                )
 
         # 6a. Verify all open intraday broker positions are covered by active broker protection (Safety Correction C.B & CV13-05)
         used_forever = {}

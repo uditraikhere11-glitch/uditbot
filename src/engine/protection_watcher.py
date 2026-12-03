@@ -33,6 +33,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from src.engine.watcher_risk_classification import legacy_risks
 from src.engine.latency_monitor import GLOBAL_LATENCY_MONITOR
 from src.models import (
     BrokerReadFailure,
@@ -1656,6 +1657,8 @@ class ProtectionWatcher:
                         if not isinstance(rec, dict):
                             continue
                         rec["reconciliation_required"] = True
+                        if not rec.get("owner_readback_failed"):
+                            rec["owner_recovery_write_retry"] = oid
                         rec["owner_readback_failed"] = True
                         rec["unreadable_broker_response"] = True
                         rec["position_state"] = PositionLifecycleState.RECONCILIATION_REQUIRED.value
@@ -5536,38 +5539,39 @@ class ProtectionWatcher:
                 changed = True
             elif recovery_candidate:
                 previous = dict(rec)
-                self.journal_db.record_system_event("OWNER_LOT_RECOVERY", "Verified prior owner acknowledgement",
-                    json.dumps({"order_id": oid, "account": expected_client_id, "open_qty": effective_parent_open_qty,
-                                "previous_state": prev_pos_state, "previous_manual_exit": rec.get("manual_exit_detected"),
-                                "previous_reason": rec.get("manual_exit_evidence_reason"), "observed_at": now_ts}))
                 rec["external_unlinked_sell_observed"] = False
-                rec["owner_evidence_error"] = ""
-                rec.pop("owner_readback_failed", None)
-                rec.pop("manual_risk_ack_unverified", None)
                 rec.pop("manual_exit_evidence_reason", None)
                 rec.pop("manual_exit_evidence_verified", None)
                 rec["position_state"] = "UNPROTECTED_MANUAL_RISK"
                 rec["confirmed_position_open_qty"] = effective_parent_open_qty
                 rec["manual_exit_detected"] = False
                 rec["manual_risk_acknowledged"] = True
-                # Phase 2D: Respect 20-transient / 37-durable flag classification:
-                # only clear reconciliation_required if zero durable risks remain on this lot.
-                from src.engine.watcher_risk_classification import legacy_risks
-                _blocking_durable_flags = {
-                    "persistence_uncertain",
-                    "last_persistence_error",
-                    "orphan_leg_risk",
-                    "orphan_legs_detected",
-                    "protection_cancel_uncertain",
-                    "ambiguous_super_order",
-                }
-                _remaining_durable = [
-                    r for r in legacy_risks(rec)
-                    if str(r) in _blocking_durable_flags
-                ]
-                rec["reconciliation_required"] = bool(_remaining_durable)
-                rec["unreadable_broker_response"] = False
-                rec["broker_quantity_unverified"] = False
+                # A verified holdings read resolves only this parent's read errors.
+                # The aggregate flag can also represent a separate durable failure.
+                risk_view = dict(rec)
+                if any(rec.get(key) for key in ("unreadable_broker_response", "broker_quantity_unverified",
+                                                "manual_risk_ack_unverified", "owner_evidence_error")):
+                    risk_view.pop("reconciliation_required", None)
+                # Only retry a failure attributed to this exact recovery write.
+                retry_readback = rec.get("owner_recovery_write_retry") == oid
+                if retry_readback:
+                    risk_view.pop("owner_readback_failed", None)
+                if legacy_risks(risk_view):
+                    rec.clear()
+                    rec.update(previous)
+                    rec["reconciliation_required"] = True
+                    rec["position_state"] = PositionLifecycleState.RECONCILIATION_REQUIRED.value
+                    if gate is not None:
+                        gate.halt_new_entries(f"Owner lot {oid}: unresolved watcher risk")
+                    self._sync_position_lifecycle(rec)
+                    changed = True
+                    continue
+                if retry_readback:
+                    rec.pop("owner_readback_failed", None)
+                    rec.pop("owner_recovery_write_retry", None)
+                rec.update(unreadable_broker_response=False, broker_quantity_unverified=False,
+                           owner_evidence_error="", reconciliation_required=False)
+                rec.pop("manual_risk_ack_unverified", None)
                 rec["broker_quantity_evidence"] = quantity_evidence
                 if not self._sync_position_lifecycle(rec):
                     rec.clear()
@@ -5575,10 +5579,15 @@ class ProtectionWatcher:
                     rec["position_state"] = PositionLifecycleState.RECONCILIATION_REQUIRED.value
                     rec["reconciliation_required"] = True
                     rec["owner_readback_failed"] = True
+                    rec["owner_recovery_write_retry"] = oid
                     rec["unreadable_broker_response"] = True
                     if gate is not None and hasattr(gate, "halt_new_entries"):
                         gate.halt_new_entries(f"Manual-risk recovery persistence failed: {oid}")
                 else:
+                    self.journal_db.record_system_event("OWNER_LOT_RECOVERY", "Verified prior owner acknowledgement",
+                        json.dumps({"order_id": oid, "account": expected_client_id, "open_qty": effective_parent_open_qty,
+                                    "previous_state": prev_pos_state, "previous_manual_exit": previous.get("manual_exit_detected"),
+                                    "previous_reason": previous.get("manual_exit_evidence_reason"), "observed_at": now_ts}))
                     logger.warning(
                         "[Protection] Manual-risk broker evidence verified for order=%s; "
                         "independent entry-gate recheck still required", oid
@@ -5847,8 +5856,6 @@ class ProtectionWatcher:
                     continue
                 try:
                     gate = getattr(self.broker, "reconciliation_gate", None)
-                    if getattr(gate, "state", None) == "BLOCKED":
-                        gate._schedule_historical_background_recheck()
                     if not self.should_poll(is_market_open_fn):
                         next_due = 0.0
                         last_signature = None
@@ -5951,6 +5958,11 @@ class ProtectionWatcher:
                                 # Keep the pre-pass signature: a new order or cancellation
                                 # arriving during the worker must not be swallowed by it.
                                 last_signature = signature
+                    # A due supervision poll may invalidate a concurrent recovery.
+                    # Start this heartbeat's independent recheck after publishing
+                    # its own findings, so the worker observes the final halt generation.
+                    if getattr(gate, "state", None) == "BLOCKED":
+                        gate._schedule_historical_background_recheck()
                 except Exception as exc:
                     self._supervision_read_complete = False
                     self._supervision_success_at = None

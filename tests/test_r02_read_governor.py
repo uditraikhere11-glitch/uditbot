@@ -301,6 +301,15 @@ sys.exit(1)
                     position_state='OPEN', entry_qty=1, buy_filled_qty=1,
                     buy_vwap=15.52, account_id=ACCOUNT,
                 )
+                # Model the watcher storage side effect as well as the lifecycle.
+                # This keeps the gate pass exercising post-supervision broker reads.
+                parent = rec['order_id']
+                fixture.watcher.terminal_orders[parent] = dict(
+                    order_id=parent, security_id=rec['security_id'], account_id=ACCOUNT,
+                    confirmed_position_open_qty=1, position_state='UNPROTECTED_MANUAL_RISK',
+                    manual_risk_acknowledged=True,
+                )
+                fixture.db.save_watcher_state({}, fixture.watcher.terminal_orders)
             fixture.watcher.reconcile_historical_order_fills.side_effect = restore_lifecycle
             def watcher_pass():
                 if drop_holdings:
