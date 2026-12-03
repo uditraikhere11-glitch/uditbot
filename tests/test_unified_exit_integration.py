@@ -4,6 +4,8 @@ Uses REAL JournalDB (SQLite WAL), REAL ProtectionWatcher (JSON + SQLite persiste
 and restart reload), REAL StartupReconciliationGate.run_startup_reconciliation(),
 REAL holding_quantity, and REAL ReadGovernor — zero network calls, zero live mutations.
 """
+import time_machine
+
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from datetime import datetime, timedelta
@@ -226,6 +228,7 @@ class UnifiedExitProductionIntegrationTests(unittest.TestCase):
         self.assertEqual(gate_restarted.state, ReconciliationState.HEALTHY)
         self.assertTrue(gate_restarted.is_accepting_entries)
 
+    @time_machine.travel("2026-11-26T14:30:00+05:30")
     def test_real_stack_historical_manual_sell_discovered_and_coexists_with_yesbank_manual_risk(self):
         # 1. Seed prior-day PDSL buy (sold offline yesterday; absent from today's tradebook/orderbook & local fills)
         buy_ts = self._seed_pdsl_open_buy(buy_ts=datetime.now(IST) - timedelta(days=3))
@@ -301,6 +304,23 @@ class UnifiedExitProductionIntegrationTests(unittest.TestCase):
         gate = StartupReconciliationGate(broker=broker, journal_db=self.db, watcher=watcher, stop_manager=self.stop_mgr)
         broker.reconciliation_gate = gate
 
+        # The SQL-seeded owner history has no watcher records. The PDSL exit
+        # can reconcile, but admission must wait for verified parent readback.
+        ok, reason = gate.run_startup_reconciliation()
+        self.assertFalse(ok)
+        self.assertIn("durable watcher parent missing or ambiguous", reason)
+        self.assertEqual(self.db.get_position_lifecycle("23126111920108")["position_state"], "POSITION_CLOSED")
+        for fill in owner_trades:
+            parent = fill["orderId"]
+            watcher.reconcile_historical_order_fills(
+                order_id=parent, correlation_id=f"EQ-YESBANK-{parent}",
+                symbol="YESBANK", security_id="11915", segment="NSE_EQ", product_type="CNC",
+                requested_qty=1, filled_qty=1, avg_fill_price=18.0,
+                manual_risk_acknowledged=True, protection_route="FOREVER_OCO",
+                now=yb_ts.timestamp(),
+            )
+        self.assertTrue(watcher._verify_recovery_saved({fill["orderId"] for fill in owner_trades}))
+
         ok1, reason = gate.run_startup_reconciliation()
         self.assertTrue(ok1, reason)
         self.assertEqual(self.db.get_position_lifecycle("23126111920108")["position_state"], "POSITION_CLOSED")
@@ -341,6 +361,33 @@ class UnifiedExitProductionIntegrationTests(unittest.TestCase):
         trades = [_trade(parent, f"B-{parent}", "BUY", qty, ts + timedelta(seconds=2), 402.5),
                   _trade(exit_order, f"S-{parent}", "SELL", qty, ts + timedelta(seconds=5), 415)]
         return trades, [dict(row, orderStatus="TRADED", filledQty=qty, quantity=qty, remainingQuantity=0) for row in trades]
+
+    @time_machine.travel("2026-11-26T14:30:00+05:30")
+    def test_conflicting_sell_after_healthy_round_trip_blocks_across_restart(self):
+        trades, orders = self._round_trip("PARENT", datetime.now(IST) - timedelta(minutes=5), 2, "EXIT")
+        broker = self._make_broker(
+            trade_book=trades, order_book=orders,
+            positions=[dict(securityId="5264", exchangeSegment="NSE_EQ", productType="CNC", netQty=0)],
+            holdings=[dict(securityId="5264", totalQty=0, dpQty=0)],
+        )
+        gate = self._gate(broker)
+        ok, reason = gate.run_startup_reconciliation()
+        self.assertTrue(ok, reason)
+        self.assertTrue(gate.is_accepting_entries)
+        broker.get_trade_book.return_value[1] = dict(trades[1], tradedQuantity=1)
+
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                if restart:
+                    self.db = JournalDB(self.db_path, account_id=ACCOUNT)
+                    gate = self._gate(broker)
+                ok, reason = gate.run_startup_reconciliation()
+                self.assertFalse(ok, reason)
+                self.assertIn("Failed to persist broker trade fill for order EXIT", reason)
+                self.assertFalse(gate.is_accepting_entries)
+                fill = self.db.get_fill_by_exchange_trade_id("S-PARENT")
+                self.assertEqual((fill["broker_order_id"], fill["traded_quantity"]), ("EXIT", 2))
+                self.assertEqual(self.db.get_position_accounting("PARENT")["confirmed_open_qty"], 0)
 
     def test_reentry_ignores_only_verified_closed_lot(self):
         _now_ist = datetime.now(IST).replace(microsecond=0)

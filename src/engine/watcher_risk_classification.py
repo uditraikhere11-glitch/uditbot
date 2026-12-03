@@ -24,6 +24,14 @@ _STATUS_FIELDS = frozenset({'exit_evidence_status', 'reanchor_status',
                             'target_leg_mod_state', 'sl_leg_mod_state', 'protection_status'})
 
 
+# Historical watcher records can contain these additional spellings. Retain
+# the observed field name so durable issue evidence links to the stored value.
+_LEGACY_RISK_FIELDS = DURABLE_RISK_FIELDS | {
+    "protection_cancel_uncertain", "orphan_leg_risk", "orphan_legs_detected",
+    "ambiguous_super_order",
+}
+
+
 def legacy_risks(record: Mapping) -> tuple[str, ...]:
     """Conservatively report durable risk without mutating the supplied record.
 
@@ -34,7 +42,7 @@ def legacy_risks(record: Mapping) -> tuple[str, ...]:
     if not isinstance(record, Mapping):
         return ('LEGACY_UNCLASSIFIED_RISK:record',)
     risks = []
-    for field in sorted(DURABLE_RISK_FIELDS):
+    for field in sorted(_LEGACY_RISK_FIELDS):
         if '.' in field or field not in record:
             continue
         value = record[field]

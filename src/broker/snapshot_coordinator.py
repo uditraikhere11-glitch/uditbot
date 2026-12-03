@@ -142,7 +142,12 @@ def _connect_existing(directory):
         raise EvidenceUnavailable('EVIDENCE_INVALIDATION_FAULT')
     for suffix in ('-wal','-shm','-journal'):
         p=Path(str(path)+suffix)
-        if p.exists() or p.is_symlink(): _private(p)
+        # SQLite may unlink its transient files as the last connection closes.
+        # Inspect each extant entry once without following symlinks.
+        try:
+            _private(p)
+        except FileNotFoundError:
+            continue
     # mode=rw refuses accidental creation if a store is removed between
     # verification and open. No journal path is used here.
     conn=sqlite3.connect(path.as_uri()+'?mode=rw',uri=True,timeout=.15)
